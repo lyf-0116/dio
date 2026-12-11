@@ -1,5 +1,10 @@
+import 'dart:async';
+import 'dart:convert';
+
+import '../adapter.dart';
 import '../dio_exception.dart';
 import '../dio_mixin.dart';
+import '../headers.dart';
 import '../options.dart';
 import '../response.dart';
 
@@ -29,6 +34,7 @@ class LogInterceptor extends Interceptor {
     this.responseHeader = true,
     this.responseBody = false,
     this.error = true,
+    this.maxBodyLength = 4096,
     this.logPrint = _debugPrint,
   });
 
@@ -55,6 +61,13 @@ class LogInterceptor extends Interceptor {
 
   /// Print error message
   bool error;
+
+  /// The maximum number of characters (or bytes for binary data) printed for
+  /// a request or response body.
+  ///
+  /// Large bodies are truncated instead of being formatted in full, which
+  /// avoids making the logger read or buffer the entire payload.
+  int maxBodyLength;
 
   /// Log printer; defaults print log to console.
   /// In flutter, you'd better use debugPrint.
@@ -131,7 +144,7 @@ class LogInterceptor extends Interceptor {
 
     if (requestBody) {
       logPrint('data:');
-      _printAll(options.data);
+      _printBody(options.data);
     }
 
     logPrint('');
@@ -162,10 +175,76 @@ class LogInterceptor extends Interceptor {
 
     if (responseBody) {
       logPrint('Response Text:');
-      _printAll(response.toString());
+      final contentLength = _contentLength(response);
+      if (contentLength != null && contentLength > maxBodyLength) {
+        logPrint('<body omitted: $contentLength bytes>');
+      } else {
+        _printBody(response.data);
+      }
     }
 
     logPrint('');
+  }
+
+  int? _contentLength(Response response) {
+    final value = response.headers.value(Headers.contentLengthHeader);
+    return int.tryParse(value ?? '');
+  }
+
+  void _printBody(Object? data) {
+    if (data == null) {
+      logPrint('null');
+      return;
+    }
+    if (data is String) {
+      _printTruncated(data);
+      return;
+    }
+    if (data is List<int>) {
+      if (data.length > maxBodyLength) {
+        logPrint('<${data.length} bytes omitted>');
+      } else {
+        _printAll(data);
+      }
+      return;
+    }
+    if (data is ResponseBody || data is Stream) {
+      logPrint('<stream body not consumed>');
+      return;
+    }
+    if (data is Map || data is List) {
+      _printTruncated(_boundedJsonEncode(data));
+      return;
+    }
+    _printTruncated(data.toString());
+  }
+
+  void _printTruncated(String text) {
+    if (maxBodyLength <= 0 || text.length <= maxBodyLength) {
+      _printAll(text);
+      return;
+    }
+    logPrint(
+      '${text.substring(0, maxBodyLength)}\n'
+      '... [truncated ${text.length - maxBodyLength} characters]',
+    );
+  }
+
+  String _boundedJsonEncode(Object? data) {
+    if (maxBodyLength <= 0) {
+      return json.encode(data);
+    }
+    final sink = _LimitedStringSink(maxBodyLength);
+    try {
+      final input = const JsonEncoder().startChunkedConversion(sink);
+      input.add(data);
+      input.close();
+      return sink.toString();
+    } on _BodyTooLarge {
+      return '$sink\n... [truncated]';
+    } catch (_) {
+      return '<${data.runtimeType} body not encodable>';
+    }
   }
 
   void _printKV(String key, Object? v) {
@@ -175,6 +254,40 @@ class LogInterceptor extends Interceptor {
   void _printAll(Object? msg) {
     msg.toString().split('\n').forEach(logPrint);
   }
+}
+
+class _LimitedStringSink implements Sink<String> {
+  _LimitedStringSink(this.limit);
+
+  final int limit;
+  final StringBuffer _buffer = StringBuffer();
+  bool _overflowed = false;
+
+  @override
+  void add(String chunk) {
+    if (_overflowed) {
+      return;
+    }
+    final remaining = limit - _buffer.length;
+    if (chunk.length > remaining) {
+      if (remaining > 0) {
+        _buffer.write(chunk.substring(0, remaining));
+      }
+      _overflowed = true;
+      throw const _BodyTooLarge();
+    }
+    _buffer.write(chunk);
+  }
+
+  @override
+  void close() {}
+
+  @override
+  String toString() => _buffer.toString();
+}
+
+class _BodyTooLarge implements Exception {
+  const _BodyTooLarge();
 }
 
 void _debugPrint(Object? object) {

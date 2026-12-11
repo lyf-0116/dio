@@ -73,6 +73,32 @@ void main() {
       });
     });
 
+    test('closes the source when the consumer cancels', () async {
+      var closed = false;
+      var timeoutWatchCancelled = false;
+      final stream = handleResponseStream(
+        RequestOptions(
+          receiveTimeout: const Duration(seconds: 10),
+        ),
+        ResponseBody(
+          source.stream,
+          200,
+          onClose: () => closed = true,
+        ),
+        onReceiveTimeoutWatchCancelled: () => timeoutWatchCancelled = true,
+      );
+
+      final subscription = stream.listen((_) {});
+      source.add(Uint8List.fromList([0]));
+      await Future<void>.delayed(Duration.zero);
+
+      await subscription.cancel();
+
+      expect(source.hasListener, isFalse);
+      expect(closed, isTrue);
+      expect(timeoutWatchCancelled, isTrue);
+    });
+
     test('sends progress with total', () async {
       int count = 0;
       int total = 0;

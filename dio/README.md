@@ -583,6 +583,9 @@ otherwise modifications by following interceptors will not be logged.
 dio.interceptors.add(LogInterceptor(responseBody: false)); // Do not output responses body.
 ```
 
+Large bodies are truncated to `maxBodyLength` (4096 characters by default),
+and streamed response bodies are not consumed by the logger.
+
 **Note:** When using the default `logPrint` function, logs will only be printed
 in DEBUG mode (when the assertion is enabled).
 

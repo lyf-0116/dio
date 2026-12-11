@@ -21,17 +21,6 @@ Stream<Uint8List> handleResponseStream(
   @visibleForTesting void Function()? onReceiveTimeoutWatchCancelled,
 }) {
   final source = response.stream;
-  late StreamSubscription<List<int>> responseSubscription;
-  final responseSink = StreamController<Uint8List>(
-    onPause: () => responseSubscription.pause(),
-    onResume: () => responseSubscription.resume(),
-  );
-
-  late int totalLength;
-  int receivedLength = 0;
-  if (options.onReceiveProgress != null) {
-    totalLength = response.contentLength;
-  }
 
   final receiveTimeout = options.receiveTimeout ?? Duration.zero;
   final receiveStopwatch = Stopwatch();
@@ -46,6 +35,35 @@ Stream<Uint8List> handleResponseStream(
       ..reset();
   }
 
+  late StreamSubscription<List<int>> responseSubscription;
+  late int totalLength;
+  bool sourceFinished = false;
+  bool responseClosed = false;
+  int receivedLength = 0;
+  if (options.onReceiveProgress != null) {
+    totalLength = response.contentLength;
+  }
+
+  void closeResponse() {
+    if (!responseClosed) {
+      responseClosed = true;
+      response.close();
+    }
+  }
+
+  final responseSink = StreamController<Uint8List>(
+    onPause: () => responseSubscription.pause(),
+    onResume: () => responseSubscription.resume(),
+    onCancel: () {
+      if (sourceFinished) {
+        return null;
+      }
+      stopWatchReceiveTimeout();
+      closeResponse();
+      return responseSubscription.cancel();
+    },
+  );
+
   void watchReceiveTimeout() {
     if (receiveTimeout <= Duration.zero) {
       return;
@@ -59,7 +77,7 @@ Stream<Uint8List> handleResponseStream(
       ..start();
     receiveTimer = Timer(receiveTimeout, () {
       stopWatchReceiveTimeout();
-      response.close();
+      closeResponse();
       responseSubscription.cancel();
       responseSink.addErrorAndClose(
         DioException.receiveTimeout(
@@ -78,7 +96,8 @@ Stream<Uint8List> handleResponseStream(
     (data) {
       watchReceiveTimeout();
       // Always true if the receive timeout was not set.
-      if (receiveStopwatch.elapsed <= receiveTimeout) {
+      if (!responseSink.isClosed &&
+          receiveStopwatch.elapsed <= receiveTimeout) {
         responseSink.add(data);
         options.onReceiveProgress?.call(
           receivedLength += data.length,
@@ -87,10 +106,12 @@ Stream<Uint8List> handleResponseStream(
       }
     },
     onError: (error, stackTrace) {
+      sourceFinished = true;
       stopWatchReceiveTimeout();
       responseSink.addErrorAndClose(error, stackTrace);
     },
     onDone: () {
+      sourceFinished = true;
       stopWatchReceiveTimeout();
       responseSubscription.cancel();
       responseSink.close();
@@ -99,9 +120,12 @@ Stream<Uint8List> handleResponseStream(
   );
 
   options.cancelToken?.whenCancel.whenComplete(() {
+    if (sourceFinished || responseSink.isClosed) {
+      return;
+    }
     stopWatchReceiveTimeout();
     // Close the response stream upon a cancellation.
-    response.close();
+    closeResponse();
     responseSubscription.cancel();
     responseSink.addErrorAndClose(options.cancelToken!.cancelError!);
   });

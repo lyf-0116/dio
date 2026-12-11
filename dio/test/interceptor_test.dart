@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
@@ -1169,6 +1170,94 @@ void main() {
     );
   });
 
+  test('retrying with Dio.fetch does not rerun request interceptors', () async {
+    final adapter = _RetryMockAdapter();
+    final dio = Dio()
+      ..httpClientAdapter = adapter
+      ..options.baseUrl = MockAdapter.mockBase;
+    var signCount = 0;
+    dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) {
+          signCount++;
+          options.headers['x-signature'] = 'signature-$signCount';
+          handler.next(options);
+        },
+        onError: (error, handler) async {
+          if (error.type != DioExceptionType.connectionError) {
+            handler.next(error);
+            return;
+          }
+          try {
+            handler.resolve(await dio.fetch(error.requestOptions));
+          } on DioException catch (e) {
+            handler.next(e);
+          }
+        },
+      ),
+    );
+
+    final options = RequestOptions(
+      path: '/retry',
+      extra: {'requestId': 'original-request'},
+    );
+    final response = await dio.fetch(options);
+
+    expect(adapter.requestCount, 2);
+    expect(signCount, 1);
+    expect(adapter.lastSignature, 'signature-1');
+    expect(response.requestOptions, same(options));
+    expect(response.requestOptions.extra['requestId'], 'original-request');
+  });
+
+  test('retrying with copied request options does not rerun interceptors',
+      () async {
+    final adapter = _RetryMockAdapter();
+    final dio = Dio()
+      ..httpClientAdapter = adapter
+      ..options.baseUrl = MockAdapter.mockBase;
+    final cancelToken = CancelToken();
+    var signCount = 0;
+    dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) {
+          signCount++;
+          options.headers['x-signature'] = 'signature-$signCount';
+          handler.next(options);
+        },
+        onError: (error, handler) async {
+          if (error.type != DioExceptionType.connectionError) {
+            handler.next(error);
+            return;
+          }
+          final options = error.requestOptions.copyWith(
+            extra: {
+              ...error.requestOptions.extra,
+              'retryCount': 1,
+            },
+          );
+          try {
+            handler.resolve(await dio.fetch(options));
+          } on DioException catch (e) {
+            handler.next(e);
+          }
+        },
+      ),
+    );
+
+    final options = RequestOptions(
+      path: '/retry-copy',
+      cancelToken: cancelToken,
+      extra: {'requestId': 'copied-request'},
+    );
+    final response = await dio.fetch(options);
+
+    expect(adapter.requestCount, 2);
+    expect(signCount, 1);
+    expect(adapter.lastSignature, 'signature-1');
+    expect(response.requestOptions.extra['requestId'], 'copied-request');
+  });
+
   group('LogInterceptor', () {
     test('requestUrl controls URL logging in requests', () async {
       final dio = Dio();
@@ -1377,6 +1466,31 @@ void main() {
       final interceptor = LogInterceptor();
       expect(interceptor.requestUrl, true);
       expect(interceptor.responseUrl, true);
+    });
+
+    test('large response bodies are truncated', () {
+      final logs = <String>[];
+      final interceptor = LogInterceptor(
+        responseUrl: false,
+        responseHeader: false,
+        responseBody: true,
+        logPrint: (o) => logs.add(o.toString()),
+      );
+      final body = 'x' * (2 * 1024 * 1024);
+      final response = Response(
+        requestOptions: RequestOptions(path: '/large'),
+        data: body,
+      );
+      response.headers.set(
+        Headers.contentLengthHeader,
+        body.length.toString(),
+      );
+
+      interceptor.onResponse(response, ResponseInterceptorHandler());
+
+      final output = logs.join('\n');
+      expect(output.length, lessThan(interceptor.maxBodyLength * 2));
+      expect(output, contains('body omitted'));
     });
   });
 
@@ -1682,4 +1796,35 @@ class _AsyncImplementsInterceptor implements Interceptor {
   void onError(DioException err, ErrorInterceptorHandler handler) {
     handler.next(err);
   }
+}
+
+class _RetryMockAdapter implements HttpClientAdapter {
+  int requestCount = 0;
+  String? lastSignature;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<List<int>>? requestStream,
+    Future? cancelFuture,
+  ) async {
+    requestCount++;
+    lastSignature = options.headers['x-signature']?.toString();
+    if (requestCount == 1) {
+      throw DioException(
+        requestOptions: options,
+        type: DioExceptionType.connectionError,
+      );
+    }
+    return ResponseBody.fromString(
+      jsonEncode({'requestId': options.extra['requestId']}),
+      200,
+      headers: {
+        Headers.contentTypeHeader: [Headers.jsonContentType],
+      },
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
 }

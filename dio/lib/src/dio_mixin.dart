@@ -24,6 +24,25 @@ import 'transformer.dart';
 
 part 'interceptor.dart';
 
+/// Identifies the [RequestOptions] whose error interceptor is currently
+/// running. A nested [Dio.fetch] for the same options is a retry: the request
+/// has already passed through the request interceptors, so re-running them
+/// would sign (or otherwise modify) an already-built request a second time.
+const _retryZoneKey = #dioRetryContext;
+
+bool _isRetryOf(RequestOptions source, RequestOptions options) {
+  if (identical(source, options)) {
+    return true;
+  }
+  // Some retry interceptors rebuild the options (for example to carry an
+  // attempt counter). Treat an options copy for the same URL, method, and
+  // cancellation scope as the same request rather than as a new request.
+  return source.cancelToken != null &&
+      identical(source.cancelToken, options.cancelToken) &&
+      source.method == options.method &&
+      source.uri == options.uri;
+}
+
 // TODO(EVERYONE): Use `mixin class` when the lower bound of SDK is raised to 3.0.0.
 abstract class DioMixin implements Dio {
   /// The base request config for the instance.
@@ -416,6 +435,11 @@ abstract class DioMixin implements Dio {
 
   @override
   Future<Response<T>> fetch<T>(RequestOptions requestOptions) async {
+    final cancelError = requestOptions.cancelToken?.cancelError;
+    if (cancelError != null) {
+      throw cancelError;
+    }
+
     if (T != dynamic &&
         !(requestOptions.responseType == ResponseType.bytes ||
             requestOptions.responseType == ResponseType.stream)) {
@@ -496,7 +520,14 @@ abstract class DioMixin implements Dio {
             : InterceptorState(assureDioException(error, requestOptions));
         Future<InterceptorState> handleError() async {
           final handler = ErrorInterceptorHandler();
-          final result = cb(state.data, handler);
+          final error = state.data as DioException;
+          // Retries are nested fetches started from an error callback. Keep
+          // that context in the zone so [fetch] can avoid running request
+          // interceptors a second time for the same request options.
+          final result = runZoned(
+            () => cb(error, handler),
+            zoneValues: {_retryZoneKey: error.requestOptions},
+          );
           _observeInterceptorCallback(
             result,
             handler,
@@ -530,17 +561,24 @@ abstract class DioMixin implements Dio {
       () => InterceptorState(requestOptions),
     );
 
-    // Add request interceptors into the request flow.
-    for (final interceptor in interceptors) {
-      final fun = interceptor is QueuedInterceptor
-          ? interceptor._handleRequest
-          : (RequestOptions options, RequestInterceptorHandler handler) =>
-              _invokeCallbackDynamically(
-                interceptor.onRequest,
-                options,
-                handler,
-              );
-      future = future.then(requestInterceptorWrapper(fun));
+    // A retry reuses the exact request options that already passed through the
+    // request interceptor chain. Running the chain again would re-sign the
+    // request and can invalidate server-side signature checks.
+    final retrySource = Zone.current[_retryZoneKey];
+    final isRetry = retrySource is RequestOptions &&
+        _isRetryOf(retrySource, requestOptions);
+    if (!isRetry) {
+      for (final interceptor in interceptors) {
+        final fun = interceptor is QueuedInterceptor
+            ? interceptor._handleRequest
+            : (RequestOptions options, RequestInterceptorHandler handler) =>
+                _invokeCallbackDynamically(
+                  interceptor.onRequest,
+                  options,
+                  handler,
+                );
+        future = future.then(requestInterceptorWrapper(fun));
+      }
     }
 
     // Add dispatching callback into the request flow.
@@ -602,7 +640,11 @@ abstract class DioMixin implements Dio {
   Future<Response<dynamic>> _dispatchRequest<T>(RequestOptions reqOpt) async {
     final cancelToken = reqOpt.cancelToken;
     try {
+      checkCancelled(cancelToken);
       final stream = await _transformData(reqOpt);
+      // Encoding may be asynchronous. A cancellation that arrives while the
+      // encoder is pending must prevent the adapter from being invoked.
+      checkCancelled(cancelToken);
       final operation = CancelableOperation.fromFuture(
         httpClientAdapter.fetch(
           reqOpt,

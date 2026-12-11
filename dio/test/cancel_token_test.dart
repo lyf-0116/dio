@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data' show Uint8List;
 
 import 'package:dio/dio.dart';
@@ -111,6 +112,66 @@ void main() {
       );
       expect(walkThroughHandlers, isFalse);
     });
+
+    test('cancelling during request encoding prevents dispatch', () async {
+      final adapter = _FlakyAdapter();
+      final dio = Dio()..httpClientAdapter = adapter;
+      final token = CancelToken();
+      final encodingStarted = Completer<void>();
+      final encoded = Completer<List<int>>();
+      addTearDown(() => dio.close(force: true));
+
+      final request = dio.post<void>(
+        'https://example.com/encode',
+        data: 'payload',
+        cancelToken: token,
+        options: Options(
+          requestEncoder: (_, __) {
+            encodingStarted.complete();
+            return encoded.future;
+          },
+        ),
+      );
+      final cancelled = expectLater(
+        request,
+        throwsDioException(DioExceptionType.cancel),
+      );
+
+      await encodingStarted.future;
+      token.cancel('cancel during encoding');
+      encoded.complete([1]);
+      await cancelled;
+      await Future<void>.delayed(Duration.zero);
+
+      expect(adapter.requestCount, 0);
+    });
+
+    test('cancelling during a retry prevents redispatch', () async {
+      final adapter = _FlakyAdapter();
+      final dio = Dio()..httpClientAdapter = adapter;
+      final retry = _RetryAllInterceptor(dio);
+      final token = CancelToken();
+      dio.interceptors.add(retry);
+      addTearDown(() => dio.close(force: true));
+
+      final request = dio.get(
+        'https://example.com/retry',
+        cancelToken: token,
+      );
+      final cancelled = expectLater(
+        request,
+        throwsDioException(DioExceptionType.cancel),
+      );
+
+      await retry.retryStarted.future;
+      token.cancel('cancel during retry');
+      retry.retryGate.complete();
+      await cancelled;
+      // Let the retry callback resume and attempt its nested fetch.
+      await Future<void>.delayed(Duration.zero);
+
+      expect(adapter.requestCount, 1);
+    });
   });
 
   test(
@@ -180,4 +241,46 @@ void main() {
     tags: ['gc'],
     testOn: 'vm',
   );
+}
+
+class _FlakyAdapter implements HttpClientAdapter {
+  int requestCount = 0;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    requestCount++;
+    throw DioException(
+      requestOptions: options,
+      type: DioExceptionType.connectionError,
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+class _RetryAllInterceptor extends Interceptor {
+  _RetryAllInterceptor(this.dio);
+
+  final Dio dio;
+  final retryStarted = Completer<void>();
+  final retryGate = Completer<void>();
+
+  @override
+  Future<void> onError(
+    DioException err,
+    ErrorInterceptorHandler handler,
+  ) async {
+    retryStarted.complete();
+    await retryGate.future;
+    try {
+      handler.resolve(await dio.fetch(err.requestOptions));
+    } on DioException catch (e) {
+      handler.next(e);
+    }
+  }
 }

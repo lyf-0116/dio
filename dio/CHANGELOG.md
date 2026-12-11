@@ -7,6 +7,18 @@ See the [Migration Guide][] for the complete breaking changes list.**
 
 - Run certificate pinning and TLS exception tests against local HTTPS servers
   instead of relying on badssl.com availability.
+- Retrying through `Dio.fetch` with the same request options no longer reruns
+  request interceptors (and therefore no longer re-signs requests), while the
+  response keeps referencing the original request options.
+- Check cancellation before request dispatch and after asynchronous request
+  encoding, so a cancelled request cannot reach the adapter again.
+- Keep `QueuedInterceptor` callbacks serial when the active request is
+  cancelled instead of starting the next callback before the cancelled one
+  returns.
+- Release adapter response resources and receive timers when a streamed
+  response consumer cancels its subscription.
+- Bound body output in `LogInterceptor` so large or streamed payloads are not
+  formatted or consumed in full.
 
 ## 5.11.1
 

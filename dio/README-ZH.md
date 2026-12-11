@@ -573,6 +573,9 @@ print(response.data); // 'fake data'
 dio.interceptors.add(LogInterceptor(responseBody: false)); // 不输出响应内容体
 ```
 
+过大的响应体会按 `maxBodyLength`（默认 4096 个字符）截断，
+流式响应体不会被日志拦截器消费。
+
 **注意：** 默认的 `logPrint` 只会在 DEBUG 模式（启用了断言）
 的情况下输出日志。
 
